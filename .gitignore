@@ -1,0 +1,13 @@
+# Local Postgres data directories and logs
+tmp/
+*.log
+
+# Compiled Go binaries (root only)
+*.exe
+/pg-agent
+/pg-proxy
+/pgcontrol
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
