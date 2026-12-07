@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"time"
 )
 
 func (i *Instance) CreateStandby(ctx context.Context, primaryHost string, primaryPort int, slotName, user string) error {
@@ -40,7 +41,6 @@ func (i *Instance) CreateStandby(ctx context.Context, primaryHost string, primar
 		"-Xs",
 		"--checkpoint", "fast",
 		"-R",
-		"-C",
 		"--slot", slotName,
 	}
 
@@ -54,10 +54,36 @@ func (i *Instance) CreateStandby(ctx context.Context, primaryHost string, primar
 	return nil
 }
 
+// ArchiveDataDir preserves the current data directory before a destructive
+// re-clone. The caller must explicitly opt in to this operation.
+func (i *Instance) ArchiveDataDir() (string, error) {
+	dataDir := filepath.Clean(i.cfg.DataDir)
+	archiveDir := fmt.Sprintf("%s.recovery-%s", dataDir, time.Now().UTC().Format("20060102T150405.000000000Z"))
+
+	if _, err := os.Stat(dataDir); err != nil {
+		return "", fmt.Errorf("failed to inspect data directory: %w", err)
+	}
+	if _, err := os.Stat(archiveDir); err == nil {
+		return "", fmt.Errorf("recovery directory already exists: %s", archiveDir)
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("failed to inspect recovery directory: %w", err)
+	}
+	if err := os.Rename(dataDir, archiveDir); err != nil {
+		return "", fmt.Errorf("failed to archive data directory to %s: %w", archiveDir, err)
+	}
+
+	return archiveDir, nil
+}
+
 func (i *Instance) Rewind(ctx context.Context, targetHost string, targetPort int, user string) error {
 	if user == "" {
 		user = "postgres"
 	}
+
+	// Remove standby.signal before pg_rewind in case pg_rewind needs to run
+	// single-user crash recovery (which rejects standby.signal).
+	standbySignal := filepath.Join(i.cfg.DataDir, "standby.signal")
+	_ = os.Remove(standbySignal)
 
 	connStr := fmt.Sprintf("host=%s port=%d user=%s", targetHost, targetPort, user)
 
@@ -72,7 +98,6 @@ func (i *Instance) Rewind(ctx context.Context, targetHost string, targetPort int
 		return fmt.Errorf("pg_rewind failed: %w (output: %s)", err, string(output))
 	}
 
-	standbySignal := filepath.Join(i.cfg.DataDir, "standby.signal")
 	if err := os.WriteFile(standbySignal, []byte(""), 0600); err != nil {
 		return fmt.Errorf("failed to write standby.signal: %w", err)
 	}
