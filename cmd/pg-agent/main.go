@@ -133,6 +133,8 @@ func main() {
 		if state.IsRecovery {
 			role = "REPLICA"
 			go runFailoverWatcher(ctx, *port, peers, inst, insp, *forceReclone)
+		} else {
+			go runPrimaryFencingWatcher(ctx, *port, peers, inst)
 		}
 		log.Printf("Node Online! Role: %s | LSN: %s | Timeline: %d", role, state.CurrentLSN, state.TimelineID)
 	}
@@ -205,16 +207,21 @@ func runFailoverWatcher(ctx context.Context, selfPort int, peers []int, inst *po
 					if err == nil {
 						log.Printf("[FAILOVER COMPLETE] Node is now PRIMARY! Timeline: %d | LSN: %s", newState.TimelineID, newState.CurrentLSN)
 					}
+					go runPrimaryFencingWatcher(ctx, selfPort, peers, inst)
 					return
 				}
 				if winnerPort == 0 {
-					// No quorum means there is no safe failover orr reparenting action.
+					// No quorum means there is no safe failover or reparenting action.
 					consecutiveFailures = 0
 					continue
 				}
 
 				log.Printf("[Election] Lost election to port %d. Waiting for winner to promote...", winnerPort)
-				time.Sleep(2 * time.Second)
+				if err := waitForWinnerPromotion(ctx, winnerPort, 10*time.Second); err != nil {
+					log.Printf("[Reparent WARN] Winner %d promotion check failed: %v", winnerPort, err)
+					consecutiveFailures = 0
+					continue
+				}
 
 				log.Printf("[Reparent] Stopping local standby and rewinding to new primary on port %d...", winnerPort)
 				if err := inst.Stop(ctx, "fast"); err != nil {
@@ -337,6 +344,91 @@ func shouldIPromote(ctx context.Context, selfPort int, peers []int, insp *monito
 	}
 
 	return bestPort == selfPort, bestPort
+}
+
+func waitForWinnerPromotion(ctx context.Context, winnerPort int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	winnerInsp := monitor.NewInspector(fmt.Sprintf("postgres://postgres@127.0.0.1:%d/postgres", winnerPort))
+
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		state, err := winnerInsp.GetState(checkCtx)
+		cancel()
+
+		if err == nil && state.IsReady && !state.IsRecovery {
+			return nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for port %d to finish promotion", winnerPort)
+}
+
+// runPrimaryFencingWatcher acts as a dead-man's switch for the Primary.
+// Once cluster quorum has been observed at least once, losing quorum for 5 consecutive
+// seconds causes the Primary to self-fence (stop immediately) to prevent split-brain writes.
+func runPrimaryFencingWatcher(ctx context.Context, selfPort int, peers []int, inst *postgres.Instance) {
+	quorum := (len(peers) / 2) + 1
+	if quorum <= 1 {
+		return
+	}
+
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	seenQuorum := false
+	lostQuorumSeconds := 0
+	fencingThreshold := 5
+
+	log.Printf("[Fencing] Primary self-fencing armed (requires %d/%d peers once cluster forms)...", quorum, len(peers))
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			reachable := 1
+			for _, peerPort := range peers {
+				if peerPort == selfPort {
+					continue
+				}
+				checkCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				peerInsp := monitor.NewInspector(fmt.Sprintf("postgres://postgres@127.0.0.1:%d/postgres", peerPort))
+				state, err := peerInsp.GetState(checkCtx)
+				cancel()
+
+				if err == nil && state.IsReady {
+					reachable++
+				}
+			}
+
+			if reachable >= quorum {
+				if !seenQuorum {
+					log.Printf("[Fencing] Cluster quorum observed (%d/%d). Dead-man switch active.", reachable, len(peers))
+				}
+				seenQuorum = true
+				lostQuorumSeconds = 0
+				continue
+			}
+
+			if !seenQuorum {
+				continue // Still waiting for initial replicas to join on cold boot
+			}
+
+			lostQuorumSeconds++
+			log.Printf("[Fencing] Lost cluster quorum (%d/%d reachable, %d/%ds)!", reachable, quorum, lostQuorumSeconds, fencingThreshold)
+
+			if lostQuorumSeconds >= fencingThreshold {
+				log.Println("[FENCING] Quorum lost! Stopping local PRIMARY immediately to prevent split-brain...")
+				if err := inst.Stop(context.Background(), "immediate"); err != nil {
+					log.Printf("[FENCING ERROR] Failed to stop primary: %v", err)
+				}
+				return
+			}
+		}
+	}
 }
 
 func parseLSN(lsn string) (uint64, error) {

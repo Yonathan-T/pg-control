@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -82,7 +83,10 @@ func (i *Instance) Rewind(ctx context.Context, targetHost string, targetPort int
 
 	// Remove standby.signal before pg_rewind in case pg_rewind needs to run
 	// single-user crash recovery (which rejects standby.signal).
+	// If pg_rewind fails, restore standby.signal so a standby is never left looking like a primary.
 	standbySignal := filepath.Join(i.cfg.DataDir, "standby.signal")
+	_, statErr := os.Stat(standbySignal)
+	hadStandbySignal := statErr == nil
 	_ = os.Remove(standbySignal)
 
 	connStr := fmt.Sprintf("host=%s port=%d user=%s", targetHost, targetPort, user)
@@ -95,6 +99,9 @@ func (i *Instance) Rewind(ctx context.Context, targetHost string, targetPort int
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		if hadStandbySignal {
+			_ = os.WriteFile(standbySignal, []byte(""), 0600)
+		}
 		return fmt.Errorf("pg_rewind failed: %w (output: %s)", err, string(output))
 	}
 
@@ -102,18 +109,32 @@ func (i *Instance) Rewind(ctx context.Context, targetHost string, targetPort int
 		return fmt.Errorf("failed to write standby.signal: %w", err)
 	}
 
-	autConf := filepath.Join(i.cfg.DataDir, "postgresql.auto.conf")
-	connInfoLine := fmt.Sprintf("\nprimary_conninfo = 'host=%s port=%d user=%s'\n", targetHost, targetPort, user)
-
-	file, err := os.OpenFile(autConf, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
+	autoConf := filepath.Join(i.cfg.DataDir, "postgresql.auto.conf")
+	if err := upsertAutoConfSetting(autoConf, "primary_conninfo", fmt.Sprintf("'host=%s port=%d user=%s'", targetHost, targetPort, user)); err != nil {
 		return fmt.Errorf("failed to update postgresql.auto.conf: %w", err)
 	}
-	defer file.Close()
-
-	if _, err := file.WriteString(connInfoLine); err != nil {
-		return fmt.Errorf("failed to write postgres.conninfo: %w", err)
-
-	}
 	return nil
+}
+
+func upsertAutoConfSetting(path, key, value string) error {
+	existing, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+
+	var lines []string
+	prefix := key + " ="
+	for _, line := range strings.Split(string(existing), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, prefix) || strings.HasPrefix(trimmed, key+"=") {
+			continue
+		}
+		lines = append(lines, line)
+	}
+
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	lines = append(lines, fmt.Sprintf("%s = %s", key, value), "")
+	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0600)
 }
