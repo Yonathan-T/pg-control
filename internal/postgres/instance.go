@@ -57,6 +57,18 @@ func (i *Instance) InitDB(ctx context.Context) error {
 		return fmt.Errorf("initdb failed: %w (output: %s)", err, string(output))
 	}
 
+	autoConf := filepath.Join(i.cfg.DataDir, "postgresql.auto.conf")
+	f, err := os.OpenFile(autoConf, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return fmt.Errorf("failed to open postgresql.auto.conf: %w", err)
+	}
+	defer f.Close()
+
+	walConfig := "\nwal_keep_size = '256MB'\nwal_log_hints = on\n"
+	if _, err := f.WriteString(walConfig); err != nil {
+		return fmt.Errorf("failed to write WAL config: %w", err)
+	}
+
 	return nil
 }
 
